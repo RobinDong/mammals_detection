@@ -11,6 +11,7 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile
 
 
 PROJECT = Path(__file__).resolve().parent
@@ -520,14 +521,96 @@ def calibrate(distilled_weights, finetune_run, output, *, data_root, teacher_pre
     return result
 
 
+def pack_compact_checkpoint(receipt, selection, limit):
+    """Pack the selected detection weights for the configured deployment."""
+    from pickletools import optimize
+
+    from experiments.bird_anchor_rank_pipeline import digest, save_report
+    from experiments.bird_bitplane_single_view import BitPlaneSingleViewBird
+    from experiments.bird_precise_recovery import PreciseRecoverySpineBird
+    from experiments.bird_single_view_spine import SingleViewRankedSpineBird
+
+    checkpoint = selection["checkpoint"]
+    raw = Path(checkpoint["path"])
+    if raw.stat().st_size != checkpoint["bytes"] or digest(raw) != checkpoint["sha256"]:
+        raise ValueError("The selected checkpoint changed before packing")
+    packed = receipt.parent / f"{raw.stem}_packed.pt"
+    with tempfile.TemporaryDirectory(dir=receipt.parent) as staging:
+        temporary = Path(staging) / packed.name
+        package = torch.load(raw, map_location="cpu", weights_only=False)
+        model = package["model"]
+        single_view = isinstance(model, SingleViewRankedSpineBird)
+        mixed = Path(staging) / ("w.pt" if single_view else raw.name)
+        if single_view:
+            if selection.get("inference_views") != 1:
+                raise ValueError("Expected the selected single-view checkpoint")
+            if isinstance(model, BitPlaneSingleViewBird):
+                kernels, heads, biases = model.use_mixed_precision_storage()
+                storage = dict(checkpoint_storage="single_view_bitplane", recovery_policy=model.policy,
+                               precision_profile=model.precision_profile, backbone_weights=kernels,
+                               grouped_head_weights=heads, backbone_fp16_biases=biases)
+            else:
+                packed_weights = model.use_exact_backbone_storage()
+                storage = dict(checkpoint_storage="single_view", recovery_policy=model.policy,
+                               exact_int8_backbone_weights=packed_weights)
+        elif isinstance(model, PreciseRecoverySpineBird):
+            model.use_precise_storage()
+            storage = dict(checkpoint_storage="precise_recovery", recovery_policy=model.policy)
+        else:
+            bias, decision, primary, lift, votes, first, second, *ordering = model.policy
+            model.policy = (bias, min(decision, .728), primary, lift, votes, min(first, .44), min(second, .20), *ordering)
+            model.use_uint4_head_storage()
+            storage = dict(checkpoint_storage="uint4_heads_int8_backbone", recovery_decision=model.policy[1],
+                           recovery_corroboration=model.policy[5:7])
+        torch.save(package, mixed)
+        with ZipFile(mixed) as source:
+            names = source.namelist()
+            metadata = next(name for name in names if name.endswith("/data.pkl")) if single_view else None
+            # Remove unused pickle memo entries while preserving the protocol and every tensor byte.
+            optimized_metadata = optimize(source.read(metadata)) if metadata is not None else None
+
+            def member_contents(name):
+                return optimized_metadata if name == metadata else source.read(name)
+
+            with ZipFile(temporary, "w", ZIP_DEFLATED, compresslevel=9) as output:
+                for name in names:
+                    output.writestr(name, member_contents(name))
+            size = temporary.stat().st_size
+            if size > limit:
+                raise ValueError(f"Packed PyTorch checkpoint is {size:,} bytes and exceeds the {limit:,}-byte limit")
+            with ZipFile(temporary) as output:
+                if output.namelist() != names or any(output.read(name) != member_contents(name) for name in names):
+                    raise ValueError("Packing changed the contents of the PyTorch checkpoint")
+        fingerprint = digest(temporary)
+        temporary.replace(packed)
+
+    candidate = dict(path=str(packed), sha256=fingerprint, bytes=size)
+    packed_receipt = receipt.with_name("packed_development.json")
+    save_report(packed_receipt, dict(selection, checkpoint=candidate, uncompressed_checkpoint=checkpoint, **storage))
+    return packed_receipt, candidate
+
+
 def run_compact_training(paths, directory, invoke, report):
     """Fit the compact teacher-distilled detector and publish it after verification."""
-    from experiments.bird_anchor_rank_pipeline import EVALUATION_SPLITS, MAX_TRAINED_MODEL_BYTES, compact_score_seed, digest
+    from experiments.bird_anchor_rank_pipeline import (
+        EVALUATION_SPLITS, MAX_BITPLANE_SINGLE_VIEW_MODEL_BYTES, MAX_PRECISE_MODEL_BYTES,
+        MAX_SINGLE_VIEW_MODEL_BYTES, MAX_TRAINED_MODEL_BYTES,
+        compact_score_seed, digest,
+    )
 
     fit = directory / "spine_score_fit"
     selected = directory / "compact_fit"
     verification = directory / "export_verification"
-    report["weights_limit_bytes"] = MAX_TRAINED_MODEL_BYTES
+    precise_policy = paths.get("precise_recovery_policy")
+    single_view_policy = paths.get("single_view_policy")
+    limit = MAX_TRAINED_MODEL_BYTES
+    if single_view_policy is not None:
+        bitplane = report["training_mode"] in {"compact_single_view_bitplane", "compact_single_view_bitplane_crop"}
+        limit = MAX_BITPLANE_SINGLE_VIEW_MODEL_BYTES if bitplane else MAX_SINGLE_VIEW_MODEL_BYTES
+        report["inference_views"] = 1
+    elif precise_policy is not None:
+        limit = MAX_PRECISE_MODEL_BYTES
+    report["weights_limit_bytes"] = limit
     report["stage"] = "compact_training"
     score_receipt = paths.get("compact_score_seed")
     if score_receipt is not None:
@@ -539,14 +622,26 @@ def run_compact_training(paths, directory, invoke, report):
         score_receipt = fit / "development.json"
     report["stage"] = "compact_selection"
     print("Stage 2/3: train background recovery and check development accuracy", flush=True)
-    invoke("fit_spine_shared_views", score_receipt, paths["training_plan"], selected,
-           "--gate-annotation-review", paths["annotation_review"], "--background-bank", paths["background_bank"],
-           "--corroborate", "--preserve-primary-order")
+    if single_view_policy is not None:
+        crop_args = ("--crop-manifest", paths["crop_manifest"]) if "crop_manifest" in paths else ()
+        invoke("experiments.fit_single_view_spine", score_receipt, paths["training_plan"], single_view_policy, selected,
+               *crop_args)
+    elif precise_policy is not None:
+        invoke("experiments.fit_precise_bird_recovery", score_receipt, paths["training_plan"],
+               paths["annotation_review"], paths["background_bank"], precise_policy, selected)
+    else:
+        invoke("fit_spine_shared_views", score_receipt, paths["training_plan"], selected,
+               "--gate-annotation-review", paths["annotation_review"], "--background-bank", paths["background_bank"],
+               "--corroborate", "--preserve-primary-order")
     receipt = selected / "development.json"
-    candidate = json.loads(receipt.read_text())["checkpoint"]
-    if candidate is None:
+    selection = json.loads(receipt.read_text())
+    if selection["checkpoint"] is None:
         report["stage"] = "compact_development_rejected"
         return False
+    report["stage"] = "compact_checkpoint_pack"
+    report["uncompressed_weights_bytes"] = selection["checkpoint"]["bytes"]
+    receipt, candidate = pack_compact_checkpoint(receipt, selection, limit)
+    print(f"Packed PyTorch checkpoint: {candidate['bytes']:,} bytes", flush=True)
     report["stage"] = "compact_export_and_original"
     print("Stage 3/3: verify original PyTorch and quantized ONNX splits", flush=True)
     invoke("verify_compact_bird_export", receipt, paths["training_plan"], verification)
@@ -554,14 +649,24 @@ def run_compact_training(paths, directory, invoke, report):
     report["acceptance"] = str(acceptance)
     result = json.loads(acceptance.read_text())
     tests = result.get("original", {})
+    crop_fixtures = result.get("badcases", {})
+    if "crop_manifest" in paths:
+        if set(crop_fixtures) != {"cuda:0", "cpu", "onnx_int8"} or any(
+                not check["target_met"] for check in crop_fixtures.values()):
+            report["stage"] = "compact_crop_fixtures_rejected"
+            return False
+        crops_report = directory / "badcases_640.json"
+        crops_report.write_text(json.dumps(crop_fixtures, indent=2) + "\n")
+        report["badcases"] = str(crops_report)
     if (not result["target_met"] or result["stage"] != "accepted" or result["checkpoint"] != candidate
             or result["teacher_sha256"] != TEACHER_SHA256 or result["independent_used_for_selection"]
+            or (single_view_policy is not None and result.get("inference_views") != 1)
             or set(tests) != {"cuda:0", "cpu", "onnx_int8"}
             or any(set(splits) != EVALUATION_SPLITS or not all(s["passed"] for s in splits.values()) for splits in tests.values())):
         report["stage"] = "compact_export_rejected"
         return False
-    for source, name, limit, field in ((candidate, "calibrated_conf50.pt", MAX_TRAINED_MODEL_BYTES, "weights"),
-                                       (result["onnx"], "calibrated_conf50_int8.onnx", 12_000_000, "onnx")):
+    for source, name, field in ((candidate, "calibrated_conf50.pt", "weights"),
+                                (result["onnx"], "calibrated_conf50_int8.onnx", "onnx")):
         path = Path(source["path"])
         if path.stat().st_size != source["bytes"] or source["bytes"] > limit:
             raise ValueError(f"The accepted artifact changed or exceeds its byte limit: {name}")
